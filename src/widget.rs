@@ -16,11 +16,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Shell::{SHAppBarMessage, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, APPBARDATA};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
@@ -581,18 +582,13 @@ unsafe fn show_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_COPY_DIAGNOSTICS, wide("Copiar diagnóstico").as_ptr());
     AppendMenuW(menu, MF_STRING, CMD_EXIT, wide("Sair").as_ptr());
+    apply_menu_theme(with(|a| a.light));
     let mut point: POINT = zeroed();
     GetCursorPos(&mut point);
+    let (x, y, align, exclude) = menu_anchor(hwnd, point);
+    let params = TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: exclude };
     SetForegroundWindow(hwnd);
-    let command = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
-        point.x,
-        point.y,
-        0,
-        hwnd,
-        null(),
-    );
+    let command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, x, y, hwnd, &params);
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
     match command as usize {
@@ -634,6 +630,66 @@ unsafe fn show_menu(hwnd: HWND) {
             }
         }
         _ => {}
+    }
+}
+
+/// Popup menus follow the taskbar theme, like the system's own tray menus. Win32 menus have no
+/// public dark mode: uxtheme ordinals 135 (SetPreferredAppMode) and 136 (FlushMenuThemes) are
+/// what Explorer and Notepad++ use. Missing on old builds: the menu then stays light.
+unsafe fn apply_menu_theme(light: bool) {
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemes = unsafe extern "system" fn();
+    // GetModuleHandleW first: LoadLibraryW on every menu would add a reference each time.
+    let name = wide("uxtheme.dll");
+    let mut uxtheme = GetModuleHandleW(name.as_ptr());
+    if uxtheme.is_null() {
+        uxtheme = LoadLibraryW(name.as_ptr());
+    }
+    if uxtheme.is_null() {
+        return;
+    }
+    let (Some(set_mode), Some(flush)) = (GetProcAddress(uxtheme, 135 as _), GetProcAddress(uxtheme, 136 as _)) else {
+        return;
+    };
+    const FORCE_DARK: i32 = 2;
+    const FORCE_LIGHT: i32 = 3;
+    type Proc = unsafe extern "system" fn() -> isize;
+    std::mem::transmute::<Proc, SetPreferredAppMode>(set_mode)(if light { FORCE_LIGHT } else { FORCE_DARK });
+    std::mem::transmute::<Proc, FlushMenuThemes>(flush)();
+}
+
+/// Where the menu opens: like the system tray flyouts, away from the taskbar edge (down from a
+/// top taskbar, up from a bottom one) with a gap, never over the bar. rcExclude keeps that gap
+/// when Windows has to flip the menu to fit the screen.
+unsafe fn menu_anchor(hwnd: HWND, cursor: POINT) -> (i32, i32, u32, RECT) {
+    let mut bar: APPBARDATA = zeroed();
+    bar.cbSize = size_of::<APPBARDATA>() as u32;
+    if SHAppBarMessage(ABM_GETTASKBARPOS, &mut bar) == 0 {
+        let none = RECT { left: cursor.x, top: cursor.y, right: cursor.x, bottom: cursor.y };
+        return (cursor.x, cursor.y, TPM_BOTTOMALIGN | TPM_RIGHTALIGN, none);
+    }
+    // The taskbar's DPI: the menu opens on its monitor, not where the hidden controller lives.
+    // ABM_GETTASKBARPOS leaves hWnd null, so the taskbar handle comes from find_tray().
+    let taskbar = find_tray();
+    let gap = 12 * GetDpiForWindow(if taskbar.is_null() { hwnd } else { taskbar }).max(96) as i32 / 96;
+    let mut exclude = bar.rc;
+    match bar.uEdge {
+        ABE_TOP => {
+            exclude.bottom += gap;
+            (cursor.x, exclude.bottom, TPM_TOPALIGN | TPM_RIGHTALIGN | TPM_VERTICAL, exclude)
+        }
+        ABE_LEFT => {
+            exclude.right += gap;
+            (exclude.right, cursor.y, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_HORIZONTAL, exclude)
+        }
+        ABE_RIGHT => {
+            exclude.left -= gap;
+            (exclude.left, cursor.y, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_HORIZONTAL, exclude)
+        }
+        _ => {
+            exclude.top -= gap;
+            (cursor.x, exclude.top, TPM_BOTTOMALIGN | TPM_RIGHTALIGN | TPM_VERTICAL, exclude)
+        }
     }
 }
 
