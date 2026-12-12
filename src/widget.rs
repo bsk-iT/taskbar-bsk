@@ -453,17 +453,16 @@ unsafe fn place() {
     GetWindowRect(tray, &mut tr);
     let mut nr: RECT = zeroed();
     let notify = FindWindowExW(tray, null_mut(), wide("TrayNotifyWnd").as_ptr(), null());
-    let has_notify = !notify.is_null() && GetWindowRect(notify, &mut nr) != 0 && nr.right > nr.left;
+    // While Explorer rebuilds the taskbar the notification area is missing or empty; anchoring to
+    // the taskbar edge then would drop the widget over the clock. Wait for the next tick instead.
+    if notify.is_null() || GetWindowRect(notify, &mut nr) == 0 || nr.right <= nr.left {
+        ShowWindow(widget, SW_HIDE);
+        return;
+    }
     let margin = 4 * GetDpiForWindow(tray).max(96) as i32 / 96;
     let (x, y) = match rendered {
-        Some(render::Layout::Column { .. }) => {
-            let bottom = if has_notify { nr.top } else { tr.bottom };
-            (0, bottom - tr.top - height - margin)
-        }
-        _ => {
-            let right = if has_notify { nr.left } else { tr.right };
-            (right - tr.left - width - margin, 0)
-        }
+        Some(render::Layout::Column { .. }) => (0, nr.top - tr.top - height - margin),
+        _ => (nr.left - tr.left - width - margin, 0),
     };
 
     let mut cur: RECT = zeroed();
@@ -724,8 +723,10 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             PostQuitMessage(0);
         }
         m if m == taskbar_created && m != 0 => {
+            // TaskbarCreated also arrives while Shell_TrayWnd survives; just dropping the handle
+            // would leave the old widget alive and frozen next to the new one.
+            destroy_widget();
             with(|a| {
-                a.widget = null_mut();
                 a.use_widget = false;
                 if let Some(icons) = a.tray.as_mut() {
                     icons.explorer_restarted();
