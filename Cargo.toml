@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-bsk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Battery levels of wireless mice, keyboards, headsets and controllers on the Windows 11 taskbar"
 license = "GPL-3.0-or-later"
